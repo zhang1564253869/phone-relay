@@ -1,0 +1,12 @@
+name = "phone-relay"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+compatibility_flags = ["enable_request_signal"]
+
+[[durable_objects.bindings]]
+name = "RELAY"
+class_name = "RelayDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayDO"]

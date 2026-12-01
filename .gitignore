@@ -1,0 +1,30 @@
+# Live deployment material — never publish
+deploy/
+keystore/
+
+# Build outputs
+*.apk
+*.idsig
+
+# Local tooling / process notes
+__pycache__/
+*.log
+gpt-output.log
+blindtest/
+
+# Image-generation working files (the finished icon is assets/icon-512.png)
+assets/media-generation-*
+
+# OS / editor
+.DS_Store
+
+# Internal working files — not part of the public source
+phone.sh
+render/
+workers/review.md
+*.jpg
+gemini-review*
+gpt-brief.txt
+BUILD-NOTES.md
+DESIGN.md
+FILES.md
