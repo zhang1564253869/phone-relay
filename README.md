@@ -1,165 +1,120 @@
 # Muse Phone Relay
 
-Remotely operate an Android phone from a chat session: read the screen,
-tap, swipe, type, launch apps and take screenshots — through a small
-accessibility-service app on the phone and a relay in the middle.
+在聊天会话里远程操作一台安卓手机：读屏、点击、滑动、输入、打开应用、截图——靠的是手机上一个小巧的无障碍服务应用，加一个中间中继。
 
-![App icon](assets/icon-512.png)
+![应用图标](assets/icon-512.png)
 
-The phone only makes outbound HTTPS connections to the relay; it never
-exposes a port. A controller (for example, an AI assistant on a Linux host)
-submits commands to the relay and waits for results.
+手机只主动向中继发起 HTTPS 连接，从不暴露任何端口。控制端（比如 Linux 主机上的 AI 助手）把命令提交给中继，再等待结果返回。
 
-Tested on a REDMI K90. Current release: **v1.3** (`versionCode` 4).
+已在 REDMI K90 上实测。当前版本：**v1.4**（`versionCode` 5）。
 
-## How it works
+## 工作原理
 
 ```
-Controller (phone_ctl.py) ──HTTPS──> Relay ──long-poll──> Phone app
-   POST /agent/cmd                     queue              RelayService
-   GET  /agent/result/<id>            (token auth)        + AccessibilityService
+控制端 (phone_ctl.py) ──HTTPS──> 中继 ──长轮询──> 手机应用
+   POST /agent/cmd                  命令队列          RelayService
+   GET  /agent/result/<id>         (token 鉴权)       + 无障碍服务
 ```
 
-- **Android app** (`android/`): a slim executor. `RelayService` runs as a
-  foreground service, long-polls the relay for commands and uploads results.
-  `PhoneAccessibilityService` performs the actual screen reading, taps,
-  swipes, typing and screenshots via Android's Accessibility APIs.
-- **Relay**: two interchangeable implementations sharing `relay/core.cjs`.
-  - **Cloudflare Workers** (`workers/`): Worker + Durable Object with
-    SQLite storage, so the command queue survives restarts.
-  - **Node.js** (`relay/server.js`): single-instance server, in-memory
-    queue. Requires `RELAY_TOKEN`; listens on `PORT` (default `3000`).
-    A reverse proxy in front of it must allow requests to wait 60+ seconds.
-- **Controller** (`client/phone_ctl.py`): submits commands and waits for
-  results. Configuration comes from `--server` / `--token` or the
-  `PHONE_RELAY_SERVER` / `PHONE_RELAY_TOKEN` environment variables.
+- **安卓应用**（`android/`）：一个瘦执行器。`RelayService` 以前台服务运行，向中继长轮询取命令并回传结果；`PhoneAccessibilityService` 通过安卓无障碍 API 真正执行读屏、点击、滑动、输入和截图。
+- **中继**：两套可互换的实现，共用 `relay/core.cjs`。
+  - **Cloudflare Workers**（`workers/`）：Worker + Durable Object，带 SQLite 存储，命令队列在重启后不丢失。
+  - **Node.js**（`relay/server.js`）：单实例服务器，队列在内存里。需要设置 `RELAY_TOKEN`；监听 `PORT`（默认 `3000`）。前面的反向代理必须允许请求等待 60 秒以上。
+- **控制端**（`client/phone_ctl.py`）：提交命令并等待结果。配置来自 `--server` / `--token` 参数，或 `PHONE_RELAY_SERVER` / `PHONE_RELAY_TOKEN` 环境变量。
 
-Every request carries `X-Auth-Token`. The phone, the relay and the
-controller share one random token; holding it grants access to all
-endpoints, so keep it secret and always use HTTPS in public deployments.
+每个请求都带 `X-Auth-Token`。手机、中继、控制端共用一个随机 token；拿到它就能访问全部接口，所以务必保密，公网部署时始终用 HTTPS。
 
-## Relay API
+## 中继接口
 
-| Request | Behaviour |
+| 请求 | 行为 |
 | --- | --- |
-| `POST /agent/cmd` | Enqueue `{"cmd": {"action": "tap", "params": {"x": 120, "y": 400}}}`; returns `{"id": "…"}` |
-| `GET /phone/poll` | Take one command; waits up to 25 s, empty queue returns `204` |
-| `POST /phone/result` | Store `{"id": "…", "ok": true, "data": {…}}`; first upload per id wins |
-| `GET /agent/result/<id>` | Wait up to 60 s for the result; timeout returns `{"pending": true}` |
-| `GET /health` | Returns `{"ok": true}` |
+| `POST /agent/cmd` | 入队 `{"cmd": {"action": "tap", "params": {"x": 120, "y": 400}}}`；返回 `{"id": "…"}` |
+| `GET /phone/poll` | 取一条命令；最多等 25 秒，队列为空返回 `204` |
+| `POST /phone/result` | 存入 `{"id": "…", "ok": true, "data": {…}}`；同一 id 以第一次上传为准 |
+| `GET /agent/result/<id>` | 最多等 60 秒取结果；超时返回 `{"pending": true}` |
+| `GET /health` | 返回 `{"ok": true}` |
 
-Commands and results keep the most recent 100 entries each. A command
-not picked up within 60 seconds expires. Tap/swipe coordinates are device
-screen pixels. `ui_tree` returns at most 30 levels / 2000 nodes.
-Screenshots are returned as Base64 JPEG (max width 1080, quality 60)
-together with their encoded size — scale tap coordinates using
-`screen_size` vs. the screenshot size.
+命令和结果各保留最近 100 条。命令 60 秒内没被取走就过期。点击/滑动坐标是设备屏幕像素。`ui_tree` 最多返回 30 层 / 2000 个节点。截图以 Base64 JPEG 返回（最大宽度 1080，质量 60），并附带编码后大小——用 `screen_size` 与截图尺寸的比例换算点击坐标。
 
-## Commands
+## 命令一览
 
 ```
-python3 client/phone_ctl.py ping                  # liveness check
-python3 client/phone_ctl.py size                  # screen size in pixels
-python3 client/phone_ctl.py tree                  # accessibility UI tree (JSON)
-python3 client/phone_ctl.py shot [out.jpg]        # screenshot
+python3 client/phone_ctl.py ping                  # 存活检查
+python3 client/phone_ctl.py size                  # 屏幕尺寸（像素）
+python3 client/phone_ctl.py tree                  # 无障碍界面树（JSON）
+python3 client/phone_ctl.py shot [out.jpg]        # 截图
 python3 client/phone_ctl.py tap X Y
 python3 client/phone_ctl.py swipe X1 Y1 X2 Y2 [MS]
 python3 client/phone_ctl.py input TEXT
-python3 client/phone_ctl.py key NAME             # e.g. back, home, recents
-python3 client/phone_ctl.py open PACKAGE         # launch an app by package name
+python3 client/phone_ctl.py key NAME             # 如 back、home、recents
+python3 client/phone_ctl.py open PACKAGE         # 按包名打开应用
 ```
 
-v1.2+ also supports batching several steps into a single command, so a
-whole flow (open search box → type → search) costs one network round trip
-instead of one per step.
+v1.2 起还支持把多步打包成一条命令，一整套流程（打开搜索框 → 输入 → 搜索）只花一次网络往返，不用每步一趟。
 
-## Setup
+## 部署步骤
 
-### 1. Deploy the relay
+### 1. 部署中继
 
-**Cloudflare Workers (recommended):**
+**Cloudflare Workers（推荐）：**
 
 ```bash
 cd workers
-# set the two relay tokens as secrets, then
+# 先把两个中继 token 设为 secret，然后
 npx wrangler deploy
 ```
 
-Your relay URL will be `https://phone-relay.<your-subdomain>.workers.dev`.
+你的中继地址会是 `https://phone-relay.<你的子域名>.workers.dev`。
 
-**Or Node.js:**
+**或者 Node.js：**
 
 ```bash
-RELAY_TOKEN='<generate a long random token>' PORT=3000 node relay/server.js
+RELAY_TOKEN='<生成一个足够长的随机 token>' PORT=3000 node relay/server.js
 ```
 
-Put it behind HTTPS with a proxy that allows 60+ second waits, and run
-exactly one instance (the queue lives in process memory).
+把它放在支持 60 秒以上等待的 HTTPS 代理后面，并且只跑一个实例（队列在进程内存里）。
 
-### 2. Install the app
+### 2. 安装应用
 
-Build the APK (see below) or use a signed release build. On the phone:
+自己打 APK（见下文）或使用已签名的发布构建。在手机上：
 
-1. Install the APK.
-2. In system Settings, enable the accessibility service for
-   **Muse Phone Relay** (only the phone owner can do this step).
-3. Open the app, enter the relay URL and the token, then start the
-   service. The token is stored in the app's private preferences;
-   app backup is disabled.
+1. 安装 APK。
+2. 在系统设置里为 **Muse Phone Relay** 开启无障碍服务（这一步只能手机主人自己做）。
+3. 打开应用，填入中继地址和 token，启动服务。token 存在应用的私有偏好设置里；应用备份已禁用。
 
-### 3. Test from the controller
+### 3. 从控制端测试
 
 ```bash
-export PHONE_RELAY_SERVER='https://phone-relay.<your-subdomain>.workers.dev'
-export PHONE_RELAY_TOKEN='<the same token>'
+export PHONE_RELAY_SERVER='https://phone-relay.<你的子域名>.workers.dev'
+export PHONE_RELAY_TOKEN='<同一个 token>'
 python3 client/phone_ctl.py ping
 python3 client/phone_ctl.py shot
 ```
 
-### Phone-side tips (Xiaomi / MIUI)
+### 手机端小贴士（小米 / MIUI）
 
-- Set the app's battery saver policy to **Unrestricted** and lock it in
-  the recents list — background freezing is the most common cause of
-  the phone going quiet.
-- MIUI blocks background apps from launching other apps; if a launch
-  fails, bring the target app to the foreground via recents first.
+- 把应用的省电策略设为**无限制**，并在最近任务里锁定它——后台冻结是手机“失联”最常见的原因。
+- MIUI 会拦截后台应用拉起其他应用；如果打开应用失败，先从最近任务把目标应用切到前台。
 
-## What it can and cannot do
+## 能做什么、不能做什么
 
-**Can:** UI tree, tap, swipe, text input, four system keys, launching
-apps that have a launcher entry, screenshots, screen size, ping.
-`START_STICKY` resumes the service when the system reclaims it.
+**能做：** 界面树、点击、滑动、文本输入、四个系统按键、打开有启动入口的应用、截图、屏幕尺寸、ping。系统回收服务时 `START_STICKY` 会把它拉回来。
 
-**Cannot (v1 scope):** device pairing, multiple devices, cross-process
-persistence (Node relay), command cancellation, automatic replay,
-real-time video, boot auto-start, unlocking the phone, or bypassing
-system permissions. Android decides which nodes are readable, which
-apps can be launched, and whether screenshots are available. Text
-input falls back to the system clipboard and may overwrite its content.
+**不能做（v1 范围）：** 设备配对、多设备、跨进程持久化（Node 版中继）、命令取消、自动重发、实时视频、开机自启、解锁手机、绕过系统权限。哪些节点可读、哪些应用能打开、截图是否可用，都由安卓系统决定。文本输入会回退到系统剪贴板，可能覆盖剪贴板原有内容。
 
-Irreversible actions (sending messages, payments, deletions, submissions)
-must be confirmed with the phone owner before the command is issued —
-the phone executes instructions; it does not judge what a button means.
+不可逆操作（发消息、付款、删除、提交）在下发命令前必须先得到手机主人确认——手机只负责执行指令，不判断某个按钮意味着什么。
 
-## Known limitations
+## 已知限制
 
-- One phone per relay.
-- A command not fetched within 60 s expires; a result not collected in
-  time may still mean the action already happened — always verify state
-  via the UI tree or a screenshot before re-issuing.
-- The Node relay loses its queue on restart (the Workers version
-  persists it in Durable Object storage).
-- On some Xiaomi devices the accessibility screenshot callback can stall;
-  v1.2+ caps a screenshot at a 10 s hard timeout and retries with a
-  fallback method instead of blocking the service.
-- Every step costs a network round trip, so remote operation is
-  noticeably slower than tapping the phone by hand.
+- 一个中继只连一台手机。
+- 命令 60 秒内没被取走就过期；结果没及时取走不代表动作没发生——重发命令前务必先用界面树或截图核对当前状态。
+- Node 版中继重启会丢队列（Workers 版存在 Durable Object 里，不丢）。
+- 部分小米机型上无障碍截图回调可能卡住；v1.2 起截图有 10 秒硬超时，并会换一种方式重试，不会把整个服务堵死。
+- 每一步都要一次网络往返，远程操作明显比手点慢。
 
-## Building the APK
+## 打包 APK
 
-The project uses a manual build pipeline (no Gradle): aapt2 → kotlinc →
-standalone R8 (d8) → zipalign → apksigner. You need JDK 17, Android SDK
-Platform 34, Build Tools 34.0.0, and a signing keystore.
+本项目用手工流水线构建（不用 Gradle）：aapt2 → kotlinc → 独立 R8（d8）→ zipalign → apksigner。需要 JDK 17、Android SDK Platform 34、Build Tools 34.0.0 和一个签名密钥库。
 
 ```bash
 set -eu
@@ -184,34 +139,26 @@ zip -j "$pr_build/unsigned.apk" "$pr_build"/dex/classes*.dex
 printf '%s\n' "$pr_build/phone-relay.apk"
 ```
 
-Kotlin code uses only public SDK APIs and the Kotlin standard library;
-the APK contains no native libraries and runs on arm64 (minSdk 30,
-targetSdk 34).
+Kotlin 代码只用公开 SDK API 和 Kotlin 标准库；APK 不含原生库，可在 arm64 上运行（minSdk 30，targetSdk 34）。
 
-## Repository layout
+## 仓库结构
 
-| Path | Purpose |
+| 路径 | 用途 |
 | --- | --- |
-| `DESIGN.md` | Architecture, protocol, security boundaries, v1 scope |
-| `BUILD-NOTES.md` | Build handover notes |
-| `android/` | App source: manifest, resources, three Kotlin files |
-| `assets/icon-512.png` | Launcher icon |
-| `relay/` | Shared relay core (`core.cjs`) + Node.js server |
-| `workers/` | Cloudflare Workers relay (Durable Object) |
-| `client/phone_ctl.py` | Controller CLI |
-| `deploy/` | **Not in this repo** — live deployment files, tokens, keystore passwords |
-| `keystore/` | **Not in this repo** — signing keystore |
+| `android/` | 应用源码：清单、资源、三个 Kotlin 文件 |
+| `assets/icon-512.png` | 启动图标 |
+| `relay/` | 中继共享核心（`core.cjs`）+ Node.js 服务器 |
+| `workers/` | Cloudflare Workers 中继（Durable Object） |
+| `client/phone_ctl.py` | 控制端命令行工具 |
+| `deploy/` | **不在本仓库**——线上部署文件、token、密钥库密码 |
+| `keystore/` | **不在本仓库**——签名密钥库 |
 
-## Security — read before publishing or deploying
+## 安全须知——发布或部署前必读
 
-- **Never commit `deploy/` or `keystore/`**: they hold live relay
-  tokens, the Cloudflare API token and the signing keystore. They are
-  covered by `.gitignore`; check `git status` before every push.
-- The relay URL and token are entered in the app at runtime (or via
-  environment variables for the controller). No credential is hard-coded
-  in the source.
-- The app sends no data anywhere except to the relay URL you configure.
+- **绝不要提交 `deploy/` 或 `keystore/`**：里面是线上中继 token、Cloudflare API token 和签名密钥库。它们已被 `.gitignore` 覆盖；每次推送前先看一眼 `git status`。
+- 中继地址和 token 在应用运行时填入（控制端走环境变量）。源码里没有硬编码任何凭据。
+- 应用不向你配置的中继地址之外的任何地方发送数据。
 
-## License
+## 开源协议
 
-MIT — see [LICENSE](LICENSE).
+MIT——见 [LICENSE](LICENSE)。
