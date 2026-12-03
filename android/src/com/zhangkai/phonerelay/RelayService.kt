@@ -24,31 +24,39 @@ import java.util.concurrent.TimeoutException
 
 internal class RelaySettings private constructor(val server: String, val token: String) {
     fun save(c: Context) {
-        preferences(c).edit().putString("server", server).putString("token", token).apply()
+        preferences(c).edit()
+            .putString("server", server)
+            .putString("token", token)
+            .apply()
     }
 
     companion object {
         fun preferences(c: Context) = c.getSharedPreferences("relay", Context.MODE_PRIVATE)
 
-        @Synchronized fun device(c: Context): String {
-            val p = preferences(c)
-            return p.getString("device", null) ?: UUID.randomUUID().toString().also {
-                p.edit().putString("device", it).apply()
+        @Synchronized
+        fun device(c: Context): String {
+            val prefs = preferences(c)
+            return prefs.getString("device", null) ?: UUID.randomUUID().toString().also { deviceId ->
+                prefs.edit().putString("device", deviceId).apply()
             }
         }
 
         fun load(c: Context) = runCatching {
-            val p = preferences(c)
-            parse(p.getString("server", "").orEmpty(), p.getString("token", "").orEmpty())
+            val prefs = preferences(c)
+            parse(prefs.getString("server", "").orEmpty(), prefs.getString("token", "").orEmpty())
         }.getOrNull()
 
         fun parse(server: String, token: String): RelaySettings {
             val address = server.trim().trimEnd('/')
-            val u = runCatching { URI(address) }.getOrNull()
-            require(u != null && !u.host.isNullOrBlank() && u.rawUserInfo == null &&
-                u.rawQuery == null && u.rawFragment == null && (u.port == -1 || u.port in 1..65535) &&
-                (u.scheme.equals("https", true) || (u.scheme.equals("http", true) &&
-                u.host.lowercase() in setOf("localhost", "127.0.0.1", "[::1]", "::1")))) {
+            val uri = runCatching { URI(address) }.getOrNull()
+            require(
+                uri != null && !uri.host.isNullOrBlank() &&
+                    uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null &&
+                    (uri.port == -1 || uri.port in 1..65535) &&
+                    (uri.scheme.equals("https", true) ||
+                        (uri.scheme.equals("http", true) &&
+                            uri.host.lowercase() in setOf("localhost", "127.0.0.1", "[::1]", "::1")))
+            ) {
                 "请输入 HTTPS 地址，本机调试可使用回环 HTTP"
             }
             require(token.isNotBlank() && token.all { it.code in 32..126 } && token == token.trim()) {
@@ -59,20 +67,29 @@ internal class RelaySettings private constructor(val server: String, val token: 
     }
 }
 
-internal fun commandSuccess(data: Any = JSONObject()) = JSONObject().put("ok", true).put("data", data)
+internal fun commandSuccess(data: Any = JSONObject()) =
+    JSONObject().put("ok", true).put("data", data)
+
 internal fun commandFailure(reason: String) =
     JSONObject().put("ok", false).put("data", JSONObject().put("reason", reason))
 
 class RelayService : Service() {
     companion object {
-        @Volatile var running = false
+        @Volatile
+        var running = false
             private set
-        @Volatile var connectionStatus = "已停止"
+
+        @Volatile
+        var connectionStatus = "已停止"
             private set
     }
 
-    @Volatile private var active = false
-    @Volatile private var connection: HttpURLConnection? = null
+    @Volatile
+    private var active = false
+
+    @Volatile
+    private var connection: HttpURLConnection? = null
+
     private val worker = Executors.newSingleThreadExecutor()
     private val canceller = ScheduledThreadPoolExecutor(2).apply { removeOnCancelPolicy = true }
     private val monitor = Object()
@@ -86,14 +103,24 @@ class RelayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (active) return START_STICKY
         try {
+            val channelId = "phone_relay"
             getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel("phone_relay", "Muse 中继服务", NotificationManager.IMPORTANCE_LOW))
-            val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
-                PendingIntent.FLAG_IMMUTABLE)
-            val note = Notification.Builder(this, "phone_relay")
-                .setSmallIcon(android.R.drawable.ic_menu_share).setContentTitle("Muse Phone Relay")
-                .setContentText("远程执行器正在运行").setContentIntent(open).setOngoing(true).build()
-            startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                NotificationChannel(channelId, "Muse 中继服务", NotificationManager.IMPORTANCE_LOW)
+            )
+            val openAppIntent = PendingIntent.getActivity(
+                this,
+                0,
+                Intent(this, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE
+            )
+            val notification = Notification.Builder(this, channelId)
+                .setSmallIcon(android.R.drawable.ic_menu_share)
+                .setContentTitle("Muse Phone Relay")
+                .setContentText("远程执行器正在运行")
+                .setContentIntent(openAppIntent)
+                .setOngoing(true)
+                .build()
+            startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } catch (_: RuntimeException) {
             connectionStatus = "系统拒绝启动前台服务"
             stopSelf(startId)
@@ -112,13 +139,18 @@ class RelayService : Service() {
         active = true
         running = true
         connectionStatus = "正在连接中继"
+
         val manager = getSystemService(ConnectivityManager::class.java)
-        val cb = object : ConnectivityManager.NetworkCallback() {
+        val networkCallback = object : ConnectivityManager.NetworkCallback() {
             private var network: Network? = null
+
             override fun onAvailable(n: Network) {
                 if (network != null && network != n) disconnect()
                 network = n
-                synchronized(monitor) { version++; monitor.notifyAll() }
+                synchronized(monitor) {
+                    version++
+                    monitor.notifyAll()
+                }
             }
 
             override fun onLost(n: Network) {
@@ -129,18 +161,19 @@ class RelayService : Service() {
             }
         }
         try {
-            manager.registerDefaultNetworkCallback(cb)
+            manager.registerDefaultNetworkCallback(networkCallback)
             cm = manager
-            callback = cb
+            callback = networkCallback
         } catch (_: RuntimeException) { }
         worker.execute { loop(settings) }
         return START_STICKY
     }
 
     private fun disconnect() {
-        val c = connection ?: return
-        try { canceller.execute { runCatching { c.disconnect() } } }
-        catch (_: RejectedExecutionException) { }
+        val currentConnection = connection ?: return
+        try {
+            canceller.execute { runCatching { currentConnection.disconnect() } }
+        } catch (_: RejectedExecutionException) { }
     }
 
     override fun onDestroy() {
@@ -158,7 +191,9 @@ class RelayService : Service() {
     }
 
     private fun status(s: String) {
-        mainExecutor.execute { if (active) connectionStatus = s }
+        mainExecutor.execute {
+            if (active) connectionStatus = s
+        }
     }
 
     private fun pause(ms: Long, generation: Long) {
@@ -169,80 +204,103 @@ class RelayService : Service() {
 
     private class HttpStatus(val code: Int) : IOException("HTTP $code")
 
-    private fun request(s: RelaySettings, path: String, body: JSONObject?, limitMs: Long): JSONObject? {
+    private fun request(
+        s: RelaySettings,
+        path: String,
+        body: JSONObject?,
+        limitMs: Long
+    ): JSONObject? {
         val url = URL(s.server + path)
-        val c = (if (url.protocol == "http") url.openConnection(Proxy.NO_PROXY)
-                 else url.openConnection()) as HttpURLConnection
-        connection = c
+        val httpConnection = (if (url.protocol == "http") {
+            url.openConnection(Proxy.NO_PROXY)
+        } else {
+            url.openConnection()
+        }) as HttpURLConnection
+        connection = httpConnection
         var reusable = false
-        var guard: ScheduledFuture<*>? = null
+        var timeoutGuard: ScheduledFuture<*>? = null
         try {
             if (!active || Thread.currentThread().isInterrupted) throw InterruptedException()
-            val budget = limitMs.coerceIn(1L, 35000L)
-            guard = canceller.schedule({ runCatching { c.disconnect() }; Unit }, budget, TimeUnit.MILLISECONDS)
-            c.instanceFollowRedirects = false
-            c.useCaches = false
-            c.connectTimeout = minOf(10000L, budget).toInt()
-            c.readTimeout = minOf(30000L, budget).toInt()
-            c.setRequestProperty("X-Auth-Token", s.token)
-            c.setRequestProperty("X-Relay-Device", deviceId)
+            val budgetMs = limitMs.coerceIn(1L, 35000L)
+            timeoutGuard = canceller.schedule(
+                {
+                    runCatching { httpConnection.disconnect() }
+                    Unit
+                },
+                budgetMs,
+                TimeUnit.MILLISECONDS
+            )
+            httpConnection.instanceFollowRedirects = false
+            httpConnection.useCaches = false
+            httpConnection.connectTimeout = minOf(10000L, budgetMs).toInt()
+            httpConnection.readTimeout = minOf(30000L, budgetMs).toInt()
+            httpConnection.setRequestProperty("X-Auth-Token", s.token)
+            httpConnection.setRequestProperty("X-Relay-Device", deviceId)
             if (body != null) {
-                val bytes = body.toString().toByteArray(Charsets.UTF_8)
-                if (bytes.size > 8 * 1024 * 1024) throw HttpStatus(413)
-                c.requestMethod = "POST"
-                c.doOutput = true
-                c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                c.setFixedLengthStreamingMode(bytes.size)
-                c.outputStream.use { it.write(bytes) }
+                val requestBytes = body.toString().toByteArray(Charsets.UTF_8)
+                if (requestBytes.size > 8 * 1024 * 1024) throw HttpStatus(413)
+                httpConnection.requestMethod = "POST"
+                httpConnection.doOutput = true
+                httpConnection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                httpConnection.setFixedLengthStreamingMode(requestBytes.size)
+                httpConnection.outputStream.use { it.write(requestBytes) }
             }
 
-            val code = c.responseCode
-            if (code == 204 && body == null) {
-                c.inputStream.close()
+            val responseCode = httpConnection.responseCode
+            if (responseCode == 204 && body == null) {
+                httpConnection.inputStream.close()
                 reusable = true
                 return null
             }
-            if (code != 200) {
-                val len = c.contentLengthLong
-                if (len in 0L..4096L) runCatching {
-                    c.errorStream?.use { input ->
-                        val buf = ByteArray(512)
-                        var left = len.toInt()
-                        while (left > 0) {
-                            val n = input.read(buf, 0, minOf(left, buf.size))
-                            if (n < 0) break
-                            left -= n
+            if (responseCode != 200) {
+                val contentLength = httpConnection.contentLengthLong
+                if (contentLength in 0L..4096L) {
+                    runCatching {
+                        httpConnection.errorStream?.use { input ->
+                            val buffer = ByteArray(512)
+                            var remainingBytes = contentLength.toInt()
+                            while (remainingBytes > 0) {
+                                val bytesRead = input.read(buffer, 0, minOf(remainingBytes, buffer.size))
+                                if (bytesRead < 0) break
+                                remainingBytes -= bytesRead
+                            }
+                            reusable = remainingBytes == 0
                         }
-                        reusable = left == 0
                     }
                 }
-                throw HttpStatus(code)
+                throw HttpStatus(responseCode)
             }
 
-            val bytes = ByteArrayOutputStream()
-            c.inputStream.use { input ->
-                val buf = ByteArray(8192)
+            val responseBytes = ByteArrayOutputStream()
+            httpConnection.inputStream.use { input ->
+                val buffer = ByteArray(8192)
                 while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    if (bytes.size() + n > 256 * 1024) throw IOException("响应过大")
-                    bytes.write(buf, 0, n)
+                    val bytesRead = input.read(buffer)
+                    if (bytesRead < 0) break
+                    if (responseBytes.size() + bytesRead > 256 * 1024) throw IOException("响应过大")
+                    responseBytes.write(buffer, 0, bytesRead)
                 }
             }
-            val text = Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes.toByteArray()))
-            val reply = JSONObject(text.toString())
+            val responseText = Charsets.UTF_8.newDecoder()
+                .decode(java.nio.ByteBuffer.wrap(responseBytes.toByteArray()))
+            val reply = JSONObject(responseText.toString())
             if (body != null && reply.opt("ok") != true) throw IOException("无效回执")
             reusable = true
             return reply
         } finally {
-            guard?.cancel(false)
+            timeoutGuard?.cancel(false)
             connection = null
-            if (!reusable || !active) runCatching { c.disconnect() }
+            if (!reusable || !active) runCatching { httpConnection.disconnect() }
         }
     }
 
-    private fun executeCommand(service: PhoneAccessibilityService, item: JSONObject, expires: Long): JSONObject {
+    private fun executeCommand(
+        service: PhoneAccessibilityService,
+        item: JSONObject,
+        expires: Long
+    ): JSONObject {
         val executor = Executors.newSingleThreadExecutor()
+        val defaultFailureReason = "执行异常，操作状态未知"
         return try {
             val future = executor.submit<JSONObject> {
                 service.execute(item.getJSONObject("cmd"), expires) { active && !executor.isShutdown }
@@ -250,81 +308,90 @@ class RelayService : Service() {
             future.get(75, TimeUnit.SECONDS)
         } catch (_: TimeoutException) {
             commandFailure("执行超时，状态未知")
-        } catch (e: ExecutionException) {
-            commandFailure(e.cause?.message ?: e.message ?: "执行异常，操作状态未知")
-        } catch (e: InterruptedException) {
-            throw e
-        } catch (e: Exception) {
-            commandFailure(e.message ?: "执行异常，操作状态未知")
+        } catch (error: ExecutionException) {
+            commandFailure(error.cause?.message ?: error.message ?: defaultFailureReason)
+        } catch (interruption: InterruptedException) {
+            throw interruption
+        } catch (error: Exception) {
+            commandFailure(error.message ?: defaultFailureReason)
         } finally {
             executor.shutdownNow()
         }
     }
 
     private fun loop(s: RelaySettings) {
-        var post: JSONObject? = null
-        var until = 0L
-        var attempts = 0
-        var delay = 1000L
+        val initialRetryDelayMs = 1000L
+        var pendingResult: JSONObject? = null
+        var resultDeadlineMs = 0L
+        var postAttempts = 0
+        var retryDelayMs = initialRetryDelayMs
         try {
             while (active && !Thread.currentThread().isInterrupted) {
                 var generation = 0L
                 try {
                     generation = synchronized(monitor) { version }
-                    val payload = post
-                    if (payload != null) {
-                        val left = until - SystemClock.elapsedRealtime()
-                        if (left > 0 && attempts < 5) {
-                            attempts++
-                            request(s, "/phone/result", payload, left)
+                    val resultToPost = pendingResult
+                    if (resultToPost != null) {
+                        val remainingMs = resultDeadlineMs - SystemClock.elapsedRealtime()
+                        if (remainingMs > 0 && postAttempts < 5) {
+                            postAttempts++
+                            request(s, "/phone/result", resultToPost, remainingMs)
                         }
-                        post = null
-                        delay = 1000
+                        pendingResult = null
+                        retryDelayMs = initialRetryDelayMs
                         continue
                     }
 
-                    val service = PhoneAccessibilityService.instance
-                    if (service == null) {
+                    val accessibilityService = PhoneAccessibilityService.instance
+                    if (accessibilityService == null) {
                         status("等待无障碍服务连接")
                         pause(1000, generation)
                         continue
                     }
-                    val before = SystemClock.elapsedRealtime()
-                    val item = request(s, "/phone/poll", null, 35000)
-                    if (!active) return
-                    delay = 1000
-                    status("中继已连接")
-                    if (item == null) continue
 
-                    val id = item.getString("id")
-                    val expires = before + item.optLong("validForMs", 60000).coerceIn(0, 60000)
-                    val lock = runCatching {
-                        getSystemService(PowerManager::class.java).newWakeLock(
-                            PowerManager.PARTIAL_WAKE_LOCK, "phonerelay:command").also { it.acquire(70000) }
+                    val pollStartedAtMs = SystemClock.elapsedRealtime()
+                    val polledItem = request(s, "/phone/poll", null, 35000)
+                    if (!active) return
+                    retryDelayMs = initialRetryDelayMs
+                    status("中继已连接")
+                    if (polledItem == null) continue
+
+                    val commandId = polledItem.getString("id")
+                    val commandDeadlineMs =
+                        pollStartedAtMs + polledItem.optLong("validForMs", 60000).coerceIn(0, 60000)
+                    val wakeLock = runCatching {
+                        getSystemService(PowerManager::class.java)
+                            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "phonerelay:command")
+                            .also { it.acquire(70000) }
                     }.getOrNull()
                     val result = try {
-                        executeCommand(service, item, expires)
+                        executeCommand(accessibilityService, polledItem, commandDeadlineMs)
                     } finally {
-                        runCatching { if (lock?.isHeld == true) lock.release() }
+                        runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
                     }
-                    post = result.put("id", id)
-                    attempts = 0
-                    until = SystemClock.elapsedRealtime() + 60000
-                } catch (e: InterruptedException) {
-                    throw e
-                } catch (e: Throwable) {
+                    pendingResult = result.put("id", commandId)
+                    postAttempts = 0
+                    resultDeadlineMs = SystemClock.elapsedRealtime() + 60000
+                } catch (interruption: InterruptedException) {
+                    throw interruption
+                } catch (error: Throwable) {
                     if (!active) return
-                    val code = (e as? HttpStatus)?.code
-                    val p = post
-                    if (p != null && code == 413 && p.optBoolean("ok")) {
-                        post = commandFailure("结果超过中继限制").put("id", p.getString("id"))
-                    } else if (p != null && code != null && code in 400..499 && code !in listOf(408, 429)) {
-                        post = null
+                    val responseCode = (error as? HttpStatus)?.code
+                    val failedResult = pendingResult
+                    if (failedResult != null && responseCode != null) {
+                        if (responseCode == 413 && failedResult.optBoolean("ok")) {
+                            pendingResult = commandFailure("结果超过中继限制")
+                                .put("id", failedResult.getString("id"))
+                        } else if (responseCode in 400..499 && responseCode !in listOf(408, 429)) {
+                            pendingResult = null
+                        }
                     }
-                    status(if (code == null) "网络异常，等待重试" else "中继返回 HTTP $code")
-                    val left = until - SystemClock.elapsedRealtime()
-                    pause(if (post == null) delay else minOf(delay, left), generation)
-                    delay = minOf(30000L, delay * 2)
+
+                    status(if (responseCode == null) "网络异常，等待重试" else "中继返回 HTTP $responseCode")
+                    val remainingMs = resultDeadlineMs - SystemClock.elapsedRealtime()
+                    val waitMs = if (pendingResult == null) retryDelayMs else minOf(retryDelayMs, remainingMs)
+                    pause(waitMs, generation)
+                    retryDelayMs = minOf(30000L, retryDelayMs * 2)
                 }
             }
         } catch (_: InterruptedException) {

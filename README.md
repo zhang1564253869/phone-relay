@@ -6,7 +6,7 @@
 
 手机只主动向中继发起 HTTPS 连接，从不暴露任何端口。控制端（比如 Linux 主机上的 AI 助手）把命令提交给中继，再等待结果返回。
 
-已在 REDMI K90 上实测。当前版本：**v1.4**（`versionCode` 5）。
+已在 REDMI K90 上实测。当前版本：**v1.5**（`versionCode` 6）。
 
 ## 工作原理
 
@@ -53,6 +53,8 @@ python3 client/phone_ctl.py open PACKAGE         # 按包名打开应用
 v1.2 起还支持把多步打包成一条命令，一整套流程（打开搜索框 → 输入 → 搜索）只花一次网络往返，不用每步一趟。
 
 ## 部署步骤
+
+> **想自己完整搭一套？** 看 [DEPLOY.md](DEPLOY.md)：从生成 token、部署 Worker、注入 secret，到装 App、开无障碍、控制端发命令和常见问题，一步不落。下面是速览版。
 
 ### 1. 部署中继
 
@@ -150,6 +152,7 @@ Kotlin 代码只用公开 SDK API 和 Kotlin 标准库；APK 不含原生库，�
 | `relay/` | 中继共享核心（`core.cjs`）+ Node.js 服务器 |
 | `workers/` | Cloudflare Workers 中继（Durable Object） |
 | `client/phone_ctl.py` | 控制端命令行工具 |
+| `DEPLOY.md` | 完整的自托管部署指南 |
 | `deploy/` | **不在本仓库**——线上部署文件、token、密钥库密码 |
 | `keystore/` | **不在本仓库**——签名密钥库 |
 

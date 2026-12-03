@@ -1,5 +1,8 @@
 import core from '../relay/core.cjs';
+
 const { Relay, problem } = core;
+const UPLOAD_TIMEOUT_MS = 30000;
+const GC_ALARM_DELAY_MS = 60000;
 
 class SqlStore {
   constructor(storage) {
@@ -7,55 +10,85 @@ class SqlStore {
     this.sql = storage.sql;
     this.sql.exec('CREATE TABLE IF NOT EXISTS relay_v2 (k TEXT PRIMARY KEY, v BLOB NOT NULL)');
   }
-  get(k) {
-    for (const row of this.sql.exec('SELECT v FROM relay_v2 WHERE k=?', k)) return row.v;
+
+  get(key) {
+    for (const row of this.sql.exec('SELECT v FROM relay_v2 WHERE k=?', key)) {
+      return row.v;
+    }
   }
-  put(k, v) {
-    const value = typeof v === 'string' ? v : v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength);
-    this.sql.exec('INSERT OR REPLACE INTO relay_v2 VALUES (?,?)', k, value);
+
+  put(key, value) {
+    const storedValue = typeof value === 'string'
+      ? value
+      : value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+    this.sql.exec('INSERT OR REPLACE INTO relay_v2 VALUES (?,?)', key, storedValue);
   }
-  del(k) { this.sql.exec('DELETE FROM relay_v2 WHERE k=?', k); }
-  tx(fn) { return this.storage.transactionSync(fn); }
+
+  del(key) {
+    this.sql.exec('DELETE FROM relay_v2 WHERE k=?', key);
+  }
+
+  tx(callback) {
+    return this.storage.transactionSync(callback);
+  }
 }
 
-async function read(request, max) {
+async function read(request, maxBytes) {
   const signal = request.signal;
-  const length = Number(request.headers.get('content-length'));
-  if (length > max) {
+  const contentLength = Number(request.headers.get('content-length'));
+
+  if (contentLength > maxBytes) {
     request.body?.cancel().catch(() => {});
     throw problem(413, 'body too large');
   }
-  if (!request.body || signal.aborted) throw problem(400, 'missing or aborted body');
+  if (!request.body || signal.aborted) {
+    throw problem(400, 'missing or aborted body');
+  }
 
   const reader = request.body.getReader();
-  let expired = false;
-  const cancel = () => { reader.cancel().catch(() => {}); };
-  const timer = setTimeout(() => {
-    expired = true;
-    cancel();
-  }, 30000);
-  signal.addEventListener('abort', cancel, { once: true });
+  let timedOut = false;
+  const cancelRead = () => {
+    reader.cancel().catch(() => {});
+  };
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    cancelRead();
+  }, UPLOAD_TIMEOUT_MS);
+
+  signal.addEventListener('abort', cancelRead, { once: true });
   try {
-    const size = Number.isSafeInteger(length) && length > 0 ? Math.min(length, max) : max;
-    const buf = new Uint8Array(size);
-    let n = 0;
+    const bufferSize = Number.isSafeInteger(contentLength) && contentLength > 0
+      ? Math.min(contentLength, maxBytes)
+      : maxBytes;
+    const buffer = new Uint8Array(bufferSize);
+    let bytesRead = 0;
+
     for (;;) {
-      const { done, value } = await reader.read();
-      if (expired) throw problem(408, 'upload timed out');
-      if (signal.aborted) throw problem(400, 'request aborted');
-      if (done) break;
-      if (value.length > buf.length - n) {
-        cancel();
+      const { done, value: chunk } = await reader.read();
+      if (timedOut) {
+        throw problem(408, 'upload timed out');
+      }
+      if (signal.aborted) {
+        throw problem(400, 'request aborted');
+      }
+      if (done) {
+        break;
+      }
+      if (chunk.length > buffer.length - bytesRead) {
+        cancelRead();
         throw problem(413, 'body too large');
       }
-      buf.set(value, n);
-      n += value.length;
+      buffer.set(chunk, bytesRead);
+      bytesRead += chunk.length;
     }
-    if (length > 0 && n !== length) throw problem(400, 'truncated body');
-    return buf.subarray(0, n);
+
+    if (contentLength > 0 && bytesRead !== contentLength) {
+      throw problem(400, 'truncated body');
+    }
+    return buffer.subarray(0, bytesRead);
   } finally {
-    clearTimeout(timer);
-    signal.removeEventListener('abort', cancel);
+    clearTimeout(timeoutId);
+    signal.removeEventListener('abort', cancelRead);
     reader.releaseLock();
   }
 }
@@ -63,34 +96,43 @@ async function read(request, max) {
 export class RelayDO {
   constructor(state, env) {
     this.storage = state.storage;
-    this.relay = new Relay(new SqlStore(this.storage), env,
-      (a, b) => crypto.subtle.timingSafeEqual(a, b));
+    this.relay = new Relay(
+      new SqlStore(this.storage),
+      env,
+      (a, b) => crypto.subtle.timingSafeEqual(a, b),
+    );
   }
 
   async alarm() {
-    if (this.relay.gc()) await this.storage.setAlarm(Date.now() + 60000);
+    if (this.relay.gc()) {
+      await this.storage.setAlarm(Date.now() + GC_ALARM_DELAY_MS);
+    }
   }
 
-  async fetch(r) {
+  async fetch(request) {
     const response = await this.relay.handle({
-      method: r.method,
-      path: new URL(r.url).pathname,
-      signal: r.signal,
-      key: r.headers.get('idempotency-key'),
-      token: r.headers.get('x-auth-token'),
-      device: r.headers.get('x-relay-device'),
-      peer: r.headers.get('cf-connecting-ip') || 'unknown',
-      read: max => read(r, max),
+      method: request.method,
+      path: new URL(request.url).pathname,
+      signal: request.signal,
+      key: request.headers.get('idempotency-key'),
+      token: request.headers.get('x-auth-token'),
+      device: request.headers.get('x-relay-device'),
+      peer: request.headers.get('cf-connecting-ip') || 'unknown',
+      read: maxBytes => read(request, maxBytes),
     });
-    if (r.method === 'POST' && response.ok && await this.storage.getAlarm() == null)
-      await this.storage.setAlarm(Date.now() + 60000);
+
+    if (request.method === 'POST' && response.ok && (await this.storage.getAlarm()) == null) {
+      await this.storage.setAlarm(Date.now() + GC_ALARM_DELAY_MS);
+    }
     return response;
   }
 }
 
 export default {
-  fetch(r, env) {
-    if (!env.RELAY) return Response.json({ error: 'relay binding missing' }, { status: 500 });
-    return env.RELAY.get(env.RELAY.idFromName('main')).fetch(r);
+  fetch(request, env) {
+    if (!env.RELAY) {
+      return Response.json({ error: 'relay binding missing' }, { status: 500 });
+    }
+    return env.RELAY.get(env.RELAY.idFromName('main')).fetch(request);
   },
 };

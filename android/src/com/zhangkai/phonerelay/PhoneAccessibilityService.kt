@@ -4,8 +4,16 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.app.KeyguardManager
 import android.content.Intent
-import android.graphics.*
-import android.os.*
+import android.graphics.Bitmap
+import android.graphics.Path
+import android.graphics.PointF
+import android.graphics.Rect
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Base64
 import android.view.Display
 import android.view.WindowManager
@@ -14,29 +22,51 @@ import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.util.concurrent.*
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 
 @Suppress("DEPRECATION")
 class PhoneAccessibilityService : AccessibilityService() {
     companion object {
-        @Volatile var instance: PhoneAccessibilityService? = null
+        @Volatile
+        var instance: PhoneAccessibilityService? = null
             private set
+
         private val images = Executors.newSingleThreadExecutor()
         private val denied = setOf(
-            "com.eg.android.AlipayGphone", "com.unionpay", "com.icbc", "cmb.pb",
-            "com.chinamworld.main", "com.chinamworld.bocmbci", "com.android.bankabc",
-            "com.onepassword.android", "com.x8bit.bitwarden", "com.android.permissioncontroller",
-            "com.google.android.permissioncontroller", "com.android.packageinstaller",
-            "com.google.android.packageinstaller", "com.miui.packageinstaller", "com.miui.securitycenter",
-            "com.coloros.safecenter", "com.oplus.safecenter", "com.huawei.systemmanager",
-            "com.hihonor.systemmanager", "com.vivo.permissionmanager", "com.iqoo.secure",
-            "com.samsung.android.packageinstaller", "com.android.settings"
+            "com.eg.android.AlipayGphone",
+            "com.unionpay",
+            "com.icbc",
+            "cmb.pb",
+            "com.chinamworld.main",
+            "com.chinamworld.bocmbci",
+            "com.android.bankabc",
+            "com.onepassword.android",
+            "com.x8bit.bitwarden",
+            "com.android.permissioncontroller",
+            "com.google.android.permissioncontroller",
+            "com.android.packageinstaller",
+            "com.google.android.packageinstaller",
+            "com.miui.packageinstaller",
+            "com.miui.securitycenter",
+            "com.coloros.safecenter",
+            "com.oplus.safecenter",
+            "com.huawei.systemmanager",
+            "com.hihonor.systemmanager",
+            "com.vivo.permissionmanager",
+            "com.iqoo.secure",
+            "com.samsung.android.packageinstaller",
+            "com.android.settings"
         )
     }
 
     private val main = Handler(Looper.getMainLooper())
-    @Volatile private var epoch = 0L
+
+    @Volatile
+    private var epoch = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -56,8 +86,13 @@ class PhoneAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    override fun onAccessibilityEvent(e: AccessibilityEvent?) { epoch++ }
-    override fun onInterrupt() { epoch++ }
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+        epoch++
+    }
+
+    override fun onInterrupt() {
+        epoch++
+    }
 
     private fun allowed(pkg: String?) {
         require(!pkg.isNullOrBlank() && pkg != packageName && pkg !in denied) {
@@ -69,43 +104,62 @@ class PhoneAccessibilityService : AccessibilityService() {
     private data class Screen(val target: Window, val windows: List<Window>, val version: Long)
 
     private fun screen(strict: Boolean = true): Screen {
-        check(instance === this && !getSystemService(KeyguardManager::class.java).isDeviceLocked &&
-            getSystemService(PowerManager::class.java).isInteractive) { "设备未解锁或服务已断开" }
+        check(
+            instance === this &&
+                !getSystemService(KeyguardManager::class.java).isDeviceLocked &&
+                getSystemService(PowerManager::class.java).isInteractive
+        ) { "设备未解锁或服务已断开" }
 
-        val v = epoch
+        val version = epoch
         val root = rootInActiveWindow ?: error("活动窗口不可读")
-        val id: Int
-        val pkg: String?
-        val rootBox = Rect()
+        val rootId: Int
+        val rootPackage: String?
+        val rootBounds = Rect()
         try {
-            id = root.windowId
-            pkg = root.packageName?.toString()
-            allowed(pkg)
-            if (!strict) root.getBoundsInScreen(rootBox)
+            rootId = root.windowId
+            rootPackage = root.packageName?.toString()
+            allowed(rootPackage)
+            if (!strict) root.getBoundsInScreen(rootBounds)
         } finally {
             root.recycle()
         }
 
-        val list = windows
-        val visible = try {
-            list.mapNotNull { w ->
-                val node = w.root ?: if (strict) error("可见窗口归属未知") else return@mapNotNull null
+        val windowList = windows
+        val visibleWindows = try {
+            windowList.mapNotNull { window ->
+                val node = window.root ?: if (strict) {
+                    error("可见窗口归属未知")
+                } else {
+                    return@mapNotNull null
+                }
+
                 try {
-                    val p = node.packageName?.toString()
-                    if (!strict && p.isNullOrBlank()) return@mapNotNull null
-                    allowed(p)
-                    Window(w.id, p!!, w.layer, Rect().also { w.getBoundsInScreen(it) })
+                    val windowPackage = node.packageName?.toString()
+                    if (!strict && windowPackage.isNullOrBlank()) return@mapNotNull null
+                    allowed(windowPackage)
+                    Window(
+                        window.id,
+                        windowPackage!!,
+                        window.layer,
+                        Rect().also { window.getBoundsInScreen(it) }
+                    )
                 } finally {
                     node.recycle()
                 }
             }
         } finally {
-            list.forEach { it.recycle() }
+            windowList.forEach { it.recycle() }
         }
-        val target = visible.singleOrNull { it.id == id && it.pkg == pkg }
-            ?: if (strict) error("无法确认目标窗口") else Window(id, pkg!!, 0, rootBox)
-        if (strict) check(v == epoch) { "窗口正在切换" }
-        return Screen(target, visible, v)
+
+        val target = visibleWindows.singleOrNull { it.id == rootId && it.pkg == rootPackage }
+            ?: if (strict) {
+                error("无法确认目标窗口")
+            } else {
+                Window(rootId, rootPackage!!, 0, rootBounds)
+            }
+
+        if (strict) check(version == epoch) { "窗口正在切换" }
+        return Screen(target, visibleWindows, version)
     }
 
     private fun verify(node: AccessibilityNodeInfo, s: Screen) {
@@ -116,41 +170,48 @@ class PhoneAccessibilityService : AccessibilityService() {
 
     fun execute(cmd: JSONObject, expires: Long, active: () -> Boolean): JSONObject {
         check(Looper.myLooper() != Looper.getMainLooper())
+
         fun available() = active() && instance === this && SystemClock.elapsedRealtime() < expires
+
         fun ready() {
             check(available()) { "命令已过期或服务已断开" }
         }
 
         if (cmd.optString("action") != "batch") return runSingle(cmd, ::ready)
 
-        val p = cmd.optJSONObject("params")
-        val steps = p?.optJSONArray("steps") ?: return commandFailure("缺少有效 steps 数组")
+        val params = cmd.optJSONObject("params")
+        val steps = params?.optJSONArray("steps") ?: return commandFailure("缺少有效 steps 数组")
         if (steps.length() > 20) return commandFailure("批量命令最多允许 20 步")
-        val delay = p.optLong("stepDelayMs", 600L).coerceIn(0L, 5000L)
+
+        val stepDelayMs = params.optLong("stepDelayMs", 600L).coerceIn(0L, 5000L)
         val results = JSONArray()
 
         fun expired() = commandFailure("命令已过期或服务已断开，已完成 ${results.length()} 步")
 
         if (!available()) return expired()
-        for (i in 0 until steps.length()) {
-            if (i > 0 && delay > 0) Thread.sleep(delay)
+        for (index in 0 until steps.length()) {
+            if (index > 0 && stepDelayMs > 0) Thread.sleep(stepDelayMs)
             if (!available()) return expired()
 
-            val prefix = "第${i + 1}步失败: "
-            val step = steps.optJSONObject(i) ?: return commandFailure(prefix + "步骤必须是命令对象")
-            if (step.optString("action") == "batch") return commandFailure(prefix + "不允许嵌套 batch")
+            val failurePrefix = "第${index + 1}步失败: "
+            val step = steps.optJSONObject(index)
+                ?: return commandFailure(failurePrefix + "步骤必须是命令对象")
+            if (step.optString("action") == "batch") {
+                return commandFailure(failurePrefix + "不允许嵌套 batch")
+            }
 
             val result = try {
                 runSingle(step, ::ready)
             } catch (e: InterruptedException) {
                 throw e
             } catch (e: Exception) {
-                return commandFailure(prefix + (e.message ?: "执行失败"))
+                return commandFailure(failurePrefix + (e.message ?: "执行失败"))
             }
+
             val data = result.optJSONObject("data")
             if (!result.optBoolean("ok")) {
                 val reason = data?.optString("reason", "执行失败") ?: "执行失败"
-                return commandFailure(prefix + reason)
+                return commandFailure(failurePrefix + reason)
             }
             results.put(data ?: JSONObject())
         }
@@ -159,12 +220,14 @@ class PhoneAccessibilityService : AccessibilityService() {
 
     private fun runSingle(cmd: JSONObject, ready: () -> Unit): JSONObject {
         val action = cmd.getString("action")
-        val p = cmd.optJSONObject("params") ?: JSONObject()
-        if (action == "ui_tree") return try {
-            ready()
-            tree(screen(strict = false), ready, strict = false)
-        } catch (e: Exception) {
-            commandFailure(e.message ?: "界面不可读")
+        val params = cmd.optJSONObject("params") ?: JSONObject()
+        if (action == "ui_tree") {
+            return try {
+                ready()
+                tree(screen(strict = false), ready, strict = false)
+            } catch (e: Exception) {
+                commandFailure(e.message ?: "界面不可读")
+            }
         }
 
         val reply = CompletableFuture<JSONObject>()
@@ -172,53 +235,63 @@ class PhoneAccessibilityService : AccessibilityService() {
             if (reply.isDone) return@Runnable
             try {
                 ready()
-                val s = if (action in setOf("tap", "swipe", "input_text", "key", "open_app", "screenshot"))
-                    screen() else null
+                val initialScreen = if (action in setOf("tap", "swipe", "input_text", "key", "open_app", "screenshot")) {
+                    screen()
+                } else {
+                    null
+                }
                 ready()
+
                 when (action) {
                     "ping" -> reply.complete(commandSuccess(JSONObject().put("pong", true)))
                     "screen_size" -> {
-                        val b = getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
-                        reply.complete(commandSuccess(JSONObject().put("width", b.width()).put("height", b.height())))
+                        val bounds = getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
+                        val dimensions = JSONObject()
+                            .put("width", bounds.width())
+                            .put("height", bounds.height())
+                        reply.complete(commandSuccess(dimensions))
                     }
                     "key" -> {
-                        val key = when (p.opt("name")) {
+                        val globalAction = when (params.opt("name")) {
                             "back" -> GLOBAL_ACTION_BACK
                             "home" -> GLOBAL_ACTION_HOME
                             "recents" -> GLOBAL_ACTION_RECENTS
                             "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
                             else -> error("未知系统按键")
                         }
-                        check(performGlobalAction(key)) { "系统拒绝按键" }
+                        check(performGlobalAction(globalAction)) { "系统拒绝按键" }
                         reply.complete(commandSuccess())
                     }
                     "open_app" -> {
-                        val pkg = p.opt("package") as? String
-                        allowed(pkg)
-                        val intent = packageManager.getLaunchIntentForPackage(pkg!!) ?: error("应用没有启动入口")
-                        check(intent.component?.packageName == pkg) { "启动目标不匹配" }
+                        val targetPackage = params.opt("package") as? String
+                        allowed(targetPackage)
+                        val intent = packageManager.getLaunchIntentForPackage(targetPackage!!)
+                            ?: error("应用没有启动入口")
+                        check(intent.component?.packageName == targetPackage) { "启动目标不匹配" }
                         ready()
                         startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                         reply.complete(commandSuccess())
                     }
                     "input_text" -> {
-                        val text = p.opt("text") as? String ?: error("缺少有效 text")
-                        val n = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: error("没有输入焦点")
+                        val text = params.opt("text") as? String ?: error("缺少有效 text")
+                        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: error("没有输入焦点")
                         try {
-                            verify(n, s!!)
-                            check(n.isEditable && !n.isPassword) { "目标字段不允许远程输入" }
-                            val args = Bundle().apply {
+                            verify(node, initialScreen!!)
+                            check(node.isEditable && !node.isPassword) { "目标字段不允许远程输入" }
+                            val arguments = Bundle().apply {
                                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
                             }
                             ready()
-                            check(n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) { "节点拒绝设置文本" }
+                            check(node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)) {
+                                "节点拒绝设置文本"
+                            }
                             reply.complete(commandSuccess())
                         } finally {
-                            n.recycle()
+                            node.recycle()
                         }
                     }
-                    "tap", "swipe" -> gesture(action, p, s!!, reply, ready)
-                    "screenshot" -> picture(s!!, reply, ready)
+                    "tap", "swipe" -> gesture(action, params, initialScreen!!, reply, ready)
+                    "screenshot" -> picture(initialScreen!!, reply, ready)
                     else -> reply.complete(commandFailure("未知 action"))
                 }
             } catch (e: Throwable) {
@@ -237,92 +310,152 @@ class PhoneAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun gesture(action: String, p: JSONObject, s: Screen, reply: CompletableFuture<JSONObject>,
-                        ready: () -> Unit) {
+    private fun gesture(
+        action: String,
+        p: JSONObject,
+        s: Screen,
+        reply: CompletableFuture<JSONObject>,
+        ready: () -> Unit
+    ) {
         fun point(x: String, y: String): PointF {
-            val a = p.getDouble(x).toFloat()
-            val b = p.getDouble(y).toFloat()
-            check(a.isFinite() && b.isFinite() && a >= 0 && b >= 0 &&
-                s.target.box.contains(a.toInt(), b.toInt())) { "坐标不在已核实的窗口内" }
-            return PointF(a, b)
+            val pointX = p.getDouble(x).toFloat()
+            val pointY = p.getDouble(y).toFloat()
+            check(
+                pointX.isFinite() && pointY.isFinite() &&
+                    pointX >= 0 && pointY >= 0 &&
+                    s.target.box.contains(pointX.toInt(), pointY.toInt())
+            ) { "坐标不在已核实的窗口内" }
+            return PointF(pointX, pointY)
         }
 
-        val tap = action == "tap"
-        val a = if (tap) point("x", "y") else point("x1", "y1")
-        val b = if (tap) a else point("x2", "y2")
-        val area = Rect(minOf(a.x, b.x).toInt(), minOf(a.y, b.y).toInt(),
-            maxOf(a.x, b.x).toInt() + 1, maxOf(a.y, b.y).toInt() + 1)
-        check(s.windows.none { it.id != s.target.id && it.layer >= s.target.layer &&
-            Rect.intersects(it.box, area) }) { "手势区域有其他窗口" }
+        val isTap = action == "tap"
+        val start = if (isTap) point("x", "y") else point("x1", "y1")
+        val end = if (isTap) start else point("x2", "y2")
+        val gestureBounds = Rect(
+            minOf(start.x, end.x).toInt(),
+            minOf(start.y, end.y).toInt(),
+            maxOf(start.x, end.x).toInt() + 1,
+            maxOf(start.y, end.y).toInt() + 1
+        )
+        check(
+            s.windows.none { window ->
+                window.id != s.target.id && window.layer >= s.target.layer &&
+                    Rect.intersects(window.box, gestureBounds)
+            }
+        ) { "手势区域有其他窗口" }
 
         val path = Path().apply {
-            moveTo(a.x, a.y)
-            if (!tap) lineTo(b.x, b.y)
+            moveTo(start.x, start.y)
+            if (!isTap) lineTo(end.x, end.y)
         }
-        val ms = if (tap) 50L else if (p.isNull("durationMs")) 300L else p.getLong("durationMs")
-        require(ms in 1..GestureDescription.getMaxGestureDuration()) { "手势时长无效" }
-        val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, ms)).build()
+        val durationMs = when {
+            isTap -> 50L
+            p.isNull("durationMs") -> 300L
+            else -> p.getLong("durationMs")
+        }
+        require(durationMs in 1..GestureDescription.getMaxGestureDuration()) { "手势时长无效" }
+        val description = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
+            .build()
+
         check(screen() == s) { "手势目标已改变" }
         ready()
-        check(dispatchGesture(g, object : GestureResultCallback() {
-            override fun onCompleted(g: GestureDescription) { reply.complete(commandSuccess()) }
-            override fun onCancelled(g: GestureDescription) { reply.complete(commandFailure("系统取消手势")) }
-        }, main)) { "系统拒绝手势" }
+        val callback = object : GestureResultCallback() {
+            override fun onCompleted(g: GestureDescription) {
+                reply.complete(commandSuccess())
+            }
+
+            override fun onCancelled(g: GestureDescription) {
+                reply.complete(commandFailure("系统取消手势"))
+            }
+        }
+        check(dispatchGesture(description, callback, main)) { "系统拒绝手势" }
     }
 
     private fun tree(s: Screen, ready: () -> Unit, strict: Boolean = true): JSONObject {
         val deadline = SystemClock.elapsedRealtime() + 8000
-        var nodes = 2000
-        var edges = 5000
-        var chars = 0
+        var remainingNodes = 2000
+        var remainingEdges = 5000
+        var totalTextLength = 0
 
         fun field(v: CharSequence?): Any {
             if (v == null) return JSONObject.NULL
-            check(v.length <= 65536 && chars <= 524288 - v.length) { "节点文本过大" }
-            chars += v.length
+            check(v.length <= 65536 && totalTextLength <= 524288 - v.length) { "节点文本过大" }
+            totalTextLength += v.length
             return v.toString()
         }
+
         fun checkTime() {
             ready()
-            check(!Thread.currentThread().isInterrupted && SystemClock.elapsedRealtime() < deadline &&
-                (!strict || epoch == s.version)) {
+            check(
+                !Thread.currentThread().isInterrupted &&
+                    SystemClock.elapsedRealtime() < deadline &&
+                    (!strict || epoch == s.version)
+            ) {
                 if (strict) "界面读取中断、超时或窗口已切换" else "界面读取中断或超时"
             }
         }
+
         fun visit(n: AccessibilityNodeInfo, d: Int): JSONObject {
             checkTime()
             if (strict) verify(n, s)
-            nodes--
-            val b = Rect().also { n.getBoundsInScreen(it) }
-            val kids = JSONArray()
+            remainingNodes--
+
+            val bounds = Rect().also { n.getBoundsInScreen(it) }
+            val children = JSONArray()
             val hidden = n.isPassword
-            if (!hidden && d < 30) for (i in 0 until n.childCount) {
-                if (nodes <= 0 || edges-- <= 0) break
-                checkTime()
-                val c = n.getChild(i) ?: continue
-                try { kids.put(visit(c, d + 1)) }
-                finally { c.recycle() }
+            if (!hidden && d < 30) {
+                for (index in 0 until n.childCount) {
+                    if (remainingNodes <= 0 || remainingEdges-- <= 0) break
+                    checkTime()
+                    val child = n.getChild(index) ?: continue
+                    try {
+                        children.put(visit(child, d + 1))
+                    } finally {
+                        child.recycle()
+                    }
+                }
             }
-            return JSONObject().put("className", field(n.className))
+
+            return JSONObject()
+                .put("className", field(n.className))
                 .put("text", if (hidden) JSONObject.NULL else field(n.text))
                 .put("contentDescription", if (hidden) JSONObject.NULL else field(n.contentDescription))
-                .put("bounds", JSONObject().put("left", b.left).put("top", b.top)
-                    .put("right", b.right).put("bottom", b.bottom))
-                .put("clickable", n.isClickable).put("editable", n.isEditable).put("children", kids)
+                .put(
+                    "bounds",
+                    JSONObject()
+                        .put("left", bounds.left)
+                        .put("top", bounds.top)
+                        .put("right", bounds.right)
+                        .put("bottom", bounds.bottom)
+                )
+                .put("clickable", n.isClickable)
+                .put("editable", n.isEditable)
+                .put("children", children)
         }
 
         val root = rootInActiveWindow ?: error("活动窗口不可读")
-        return try { commandSuccess(visit(root, 1)) }
-        finally { root.recycle() }
+        return try {
+            commandSuccess(visit(root, 1))
+        } finally {
+            root.recycle()
+        }
     }
 
     private fun picture(s: Screen, reply: CompletableFuture<JSONObject>, ready: () -> Unit) {
+        fun verifyTarget(message: String = "截图目标已改变") {
+            ready()
+            check(screen() == s) { message }
+        }
+
         fun attempt(window: Boolean) {
             if (reply.isDone) return
 
             val waiting = AtomicBoolean(true)
             val timeout = Runnable {
-                if (waiting.compareAndSet(true, false)) reply.complete(commandFailure("截图超时"))
+                if (waiting.compareAndSet(true, false)) {
+                    reply.complete(commandFailure("截图超时"))
+                }
             }
 
             fun received(): Boolean {
@@ -331,39 +464,54 @@ class PhoneAccessibilityService : AccessibilityService() {
                 return !reply.isDone
             }
 
-            val cb = object : TakeScreenshotCallback {
+            val callback = object : TakeScreenshotCallback {
                 override fun onSuccess(result: ScreenshotResult) {
                     val buffer = result.hardwareBuffer
-                    var hw: Bitmap? = null
-                    var image: Bitmap? = null
-                    var out: Bitmap? = null
+                    var hardwareBitmap: Bitmap? = null
+                    var softwareBitmap: Bitmap? = null
+                    var outputBitmap: Bitmap? = null
                     try {
                         if (!received()) return
-                        ready()
-                        check(screen() == s) { "截图时窗口已改变" }
+                        verifyTarget("截图时窗口已改变")
                         check(buffer.width.toLong() * buffer.height <= 10000000L) { "截图像素数过大" }
-                        val h = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace) ?: error("截图缓冲区不可读")
-                        hw = h
-                        val soft = h.copy(Bitmap.Config.ARGB_8888, false) ?: error("截图复制失败")
-                        image = soft
-                        val bitmap = if (soft.width <= 1080) soft else Bitmap.createScaledBitmap(soft, 1080,
-                            maxOf(1, (soft.height.toLong() * 1080 / soft.width).toInt()), true)
-                        out = bitmap
-                        val bytes = ByteArrayOutputStream()
-                        check(bitmap.compress(Bitmap.CompressFormat.JPEG, 60, bytes) && bytes.size() <= 5800000) {
-                            "截图编码失败或结果过大"
+
+                        val wrappedBitmap = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)
+                            ?: error("截图缓冲区不可读")
+                        hardwareBitmap = wrappedBitmap
+                        val copiedBitmap = wrappedBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                            ?: error("截图复制失败")
+                        softwareBitmap = copiedBitmap
+
+                        val maxWidth = 1080
+                        val bitmap = if (copiedBitmap.width <= maxWidth) {
+                            copiedBitmap
+                        } else {
+                            Bitmap.createScaledBitmap(
+                                copiedBitmap,
+                                maxWidth,
+                                maxOf(1, (copiedBitmap.height.toLong() * maxWidth / copiedBitmap.width).toInt()),
+                                true
+                            )
                         }
-                        ready()
-                        check(screen() == s) { "截图目标已改变" }
-                        reply.complete(commandSuccess(JSONObject().put("width", bitmap.width)
+                        outputBitmap = bitmap
+
+                        val bytes = ByteArrayOutputStream()
+                        check(
+                            bitmap.compress(Bitmap.CompressFormat.JPEG, 60, bytes) && bytes.size() <= 5800000
+                        ) { "截图编码失败或结果过大" }
+
+                        verifyTarget()
+                        val data = JSONObject()
+                            .put("width", bitmap.width)
                             .put("height", bitmap.height)
-                            .put("image_base64", Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP))))
+                            .put("image_base64", Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP))
+                        reply.complete(commandSuccess(data))
                     } catch (e: Throwable) {
                         reply.complete(commandFailure(e.message ?: "截图失败"))
                     } finally {
-                        if (out !== image) out?.recycle()
-                        image?.recycle()
-                        hw?.recycle()
+                        if (outputBitmap !== softwareBitmap) outputBitmap?.recycle()
+                        softwareBitmap?.recycle()
+                        hardwareBitmap?.recycle()
                         buffer.close()
                     }
                 }
@@ -372,8 +520,7 @@ class PhoneAccessibilityService : AccessibilityService() {
                     if (!received()) return
                     if (window) {
                         try {
-                            ready()
-                            check(screen() == s) { "截图目标已改变" }
+                            verifyTarget()
                             attempt(false)
                         } catch (e: Throwable) {
                             reply.complete(commandFailure(e.message ?: "截图失败"))
@@ -387,8 +534,11 @@ class PhoneAccessibilityService : AccessibilityService() {
             check(main.postDelayed(timeout, 10000L)) { "无法调度截图超时检查" }
             reply.whenComplete { _, _ -> main.removeCallbacks(timeout) }
             if (reply.isDone) return
-            if (Build.VERSION.SDK_INT >= 34 && window) takeScreenshotOfWindow(s.target.id, images, cb)
-            else takeScreenshot(Display.DEFAULT_DISPLAY, images, cb)
+            if (Build.VERSION.SDK_INT >= 34 && window) {
+                takeScreenshotOfWindow(s.target.id, images, callback)
+            } else {
+                takeScreenshot(Display.DEFAULT_DISPLAY, images, callback)
+            }
         }
 
         attempt(Build.VERSION.SDK_INT >= 34)
