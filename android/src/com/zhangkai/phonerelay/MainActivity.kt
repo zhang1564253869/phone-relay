@@ -37,7 +37,11 @@ class MainActivity : Activity() {
     private val dotDrawable = GradientDrawable().apply { shape = GradientDrawable.OVAL }
     private lateinit var start: Button
     private lateinit var stop: Button
-    private var awaitingPermission = false
+    private lateinit var overlay: Button
+    private lateinit var permission: Button
+    private var awaitingPermission: Boolean
+        get() = Ball.requesting
+        set(value) { Ball.requesting = value }
 
     private val refresh = object : Runnable {
         override fun run() {
@@ -127,8 +131,15 @@ class MainActivity : Activity() {
             Color.parseColor("#E3B7B3")
         ) {
             awaitingPermission = false
-            stopService(Intent(this, RelayService::class.java))
+            RelayService.stop(this)
             update()
+        }
+        permission = addButton("悬浮窗权限") {
+            settings(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.fromParts("package", packageName, null)))
+        }
+        overlay = addButton("显示悬浮球") {
+            Ball.enable(!Ball.enabled)
         }
         addButton("打开无障碍设置", topMarginDp = 16) {
             settings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -159,10 +170,13 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        Ball.refresh = ::update
+        Ball.reconcile()
         refresh.run()
     }
 
     override fun onPause() {
+        Ball.refresh = null
         main.removeCallbacks(refresh)
         super.onPause()
     }
@@ -200,17 +214,17 @@ class MainActivity : Activity() {
     }
 
     private fun launch() {
-        try {
-            startForegroundService(Intent(this, RelayService::class.java))
-        } catch (_: RuntimeException) {
-            message("系统拒绝启动前台服务")
-        }
+        RelayService.start(this)
         update()
     }
 
     private fun update() {
         val running = RelayService.running
-        val editable = !running && !awaitingPermission
+        val granted = Ball.allowed
+        permission.text = if (granted) "悬浮窗权限 · 已授权" else "悬浮窗权限 · 未授权（可选）"
+        overlay.text = if (Ball.enabled) "隐藏悬浮球" else "显示悬浮球"
+        overlay.isEnabled = granted
+        val editable = !running && !awaitingPermission && !RelayService.starting
         start.isEnabled = editable
         stop.isEnabled = running || awaitingPermission
         server.isEnabled = editable

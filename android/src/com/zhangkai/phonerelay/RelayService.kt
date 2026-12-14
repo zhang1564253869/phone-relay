@@ -82,6 +82,28 @@ class RelayService : Service() {
         @Volatile
         var connectionStatus = "已停止"
             private set
+
+        var starting = false
+            private set
+        private var current: RelayService? = null
+
+        fun start(c: Context) {
+            if (running || starting) return
+            starting = true
+            try {
+                c.startForegroundService(Intent(c, RelayService::class.java))
+            } catch (_: RuntimeException) {
+                starting = false
+                connectionStatus = "系统拒绝启动前台服务"
+                android.widget.Toast.makeText(c, connectionStatus, 1).show()
+            }
+            Ball.stateChanged()
+        }
+
+        fun stop(c: Context) {
+            current?.active = false
+            c.stopService(Intent(c, RelayService::class.java))
+        }
     }
 
     @Volatile
@@ -101,6 +123,7 @@ class RelayService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        starting = false
         if (active) return START_STICKY
         try {
             val channelId = "phone_relay"
@@ -118,11 +141,21 @@ class RelayService : Service() {
                 .setContentTitle("Muse Phone Relay")
                 .setContentText("远程执行器正在运行")
                 .setContentIntent(openAppIntent)
+                .apply {
+                    if (Build.VERSION.SDK_INT >= 31)
+                        setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+                }
+                .addAction(Notification.Action.Builder(
+                    android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_media_pause),
+                    "停止", PendingIntent.getBroadcast(this, 1, Intent(this, StopRelay::class.java),
+                        PendingIntent.FLAG_IMMUTABLE)
+                ).build())
                 .setOngoing(true)
                 .build()
             startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } catch (_: RuntimeException) {
             connectionStatus = "系统拒绝启动前台服务"
+            android.widget.Toast.makeText(this, connectionStatus, 1).show()
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -139,6 +172,8 @@ class RelayService : Service() {
         active = true
         running = true
         connectionStatus = "正在连接中继"
+        current = this
+        Ball.stateChanged()
 
         val manager = getSystemService(ConnectivityManager::class.java)
         val networkCallback = object : ConnectivityManager.NetworkCallback() {
@@ -177,7 +212,8 @@ class RelayService : Service() {
     }
 
     override fun onDestroy() {
-        val wasRunning = active
+        val wasRunning = current === this
+        if (wasRunning) current = null
         active = false
         callback?.let { runCatching { cm?.unregisterNetworkCallback(it) } }
         disconnect()
@@ -187,6 +223,7 @@ class RelayService : Service() {
         running = false
         if (wasRunning) connectionStatus = "已停止"
         stopForeground(STOP_FOREGROUND_REMOVE)
+        Ball.stateChanged()
         super.onDestroy()
     }
 

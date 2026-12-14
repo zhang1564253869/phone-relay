@@ -114,29 +114,30 @@ class PhoneAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow ?: error("活动窗口不可读")
         val rootId: Int
         val rootPackage: String?
-        val rootBounds = Rect()
         try {
             rootId = root.windowId
             rootPackage = root.packageName?.toString()
             allowed(rootPackage)
-            if (!strict) root.getBoundsInScreen(rootBounds)
         } finally {
             root.recycle()
         }
 
+        val ballId = Ball.windowId()
         val windowList = windows
         val visibleWindows = try {
-            windowList.mapNotNull { window ->
-                val node = window.root ?: if (strict) {
-                    error("可见窗口归属未知")
-                } else {
-                    return@mapNotNull null
-                }
-
+            windowList.map { window ->
+                val node = window.root ?: error("可见窗口归属未知")
                 try {
                     val windowPackage = node.packageName?.toString()
-                    if (!strict && windowPackage.isNullOrBlank()) return@mapNotNull null
-                    allowed(windowPackage)
+                    check(node.windowId == window.id) { "窗口归属不匹配" }
+                    if (window.id == ballId) {
+                        check(windowPackage == packageName && window.id != rootId &&
+                            window.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM
+                        ) { "悬浮球身份不匹配" }
+                        // Keep its bounds in the occlusion check.
+                    } else {
+                        allowed(windowPackage)
+                    }
                     Window(
                         window.id,
                         windowPackage!!,
@@ -152,11 +153,7 @@ class PhoneAccessibilityService : AccessibilityService() {
         }
 
         val target = visibleWindows.singleOrNull { it.id == rootId && it.pkg == rootPackage }
-            ?: if (strict) {
-                error("无法确认目标窗口")
-            } else {
-                Window(rootId, rootPackage!!, 0, rootBounds)
-            }
+            ?: error("无法确认目标窗口")
 
         if (strict) check(version == epoch) { "窗口正在切换" }
         return Screen(target, visibleWindows, version)
@@ -369,6 +366,7 @@ class PhoneAccessibilityService : AccessibilityService() {
                 reply.complete(commandFailure("系统取消手势"))
             }
         }
+        Ball.guardGesture(gestureBounds, s.windows.map { it.id })
         check(dispatchGesture(description, callback, main)) { "系统拒绝手势" }
     }
 
@@ -398,7 +396,7 @@ class PhoneAccessibilityService : AccessibilityService() {
 
         fun visit(n: AccessibilityNodeInfo, d: Int): JSONObject {
             checkTime()
-            if (strict) verify(n, s)
+            verify(n, s)
             remainingNodes--
 
             val bounds = Rect().also { n.getBoundsInScreen(it) }

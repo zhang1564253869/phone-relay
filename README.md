@@ -6,7 +6,7 @@
 
 手机只主动向中继发起 HTTPS 连接，从不暴露任何端口。控制端（比如 Linux 主机上的 AI 助手）把命令提交给中继，再等待结果返回。
 
-已在 REDMI K90 上实测。当前版本：**v1.5**（`versionCode` 6）。
+当前版本：**v1.6**（`versionCode` 7）。
 
 ## 工作原理
 
@@ -83,6 +83,14 @@ RELAY_TOKEN='<生成一个足够长的随机 token>' PORT=3000 node relay/server
 1. 安装 APK。
 2. 在系统设置里为 **Muse Phone Relay** 开启无障碍服务（这一步只能手机主人自己做）。
 3. 打开应用，填入中继地址和 token，启动服务。token 存在应用的私有偏好设置里；应用备份已禁用。
+4. 可选：点「悬浮窗权限」，在系统设置中找到 Muse Phone Relay 并允许显示在其他应用上层。返回后点「显示悬浮球」。拒绝授权仍可用主界面启停。HyperOS 若未显示，请再检查应用详情中的悬浮窗权限。
+
+#### 悬浮球
+
+- 单击切换中继，绿色「开」表示服务运行中，灰色「关」表示已停止。「…」表示正在请求权限或启动。连接情况看主界面。球使用上次保存的配置。
+- 拖动并松手记住相对位置。长按可打开主界面或隐藏球。隐藏不停止中继。进程重新创建时按显示偏好和当前权限恢复球。
+- 执行期间保留 44dp 球。点球停止后不再执行后续步骤，已提交的动作无法撤回，队列不会清空。系统可能隐藏覆盖层或取消触摸，通知「停止」可兜底。
+- 截图可能带球，界面树只读目标窗口。球成为活动窗口、打开菜单、窗口归属不明时拒绝读取或操作。点击和滑动的外接矩形须避开球及 6dp 边距，位置变化或系统放大仍可能导致误触，请拖到空白处。
 
 ### 3. 从控制端测试
 
@@ -126,11 +134,14 @@ pr_kotlinc="$(readlink -f "$(command -v kotlinc)")"
 pr_kotlin_lib="$(dirname "$(dirname "$pr_kotlinc")")/lib"
 pr_build="$(mktemp -d)"
 
-mkdir -p "$pr_build/compiled" "$pr_build/dex"
-"$pr_tools/aapt2" compile android/res/xml/accessibility_config.xml -o "$pr_build/compiled"
+mkdir -p "$pr_build/gen" "$pr_build/classes" "$pr_build/dex"
+"$pr_tools/aapt2" compile --dir android/res -o "$pr_build/res.zip"
 "$pr_tools/aapt2" link -I "$pr_jar" --manifest android/AndroidManifest.xml \
-  -o "$pr_build/unsigned.apk" "$pr_build"/compiled/*.flat
-"$pr_kotlinc" android/src -classpath "$pr_jar" -jvm-target 1.8 -d "$pr_build/app.jar"
+  --version-code 7 --version-name 1.6 --java "$pr_build/gen" \
+  -o "$pr_build/unsigned.apk" "$pr_build/res.zip"
+javac -source 8 -target 8 -cp "$pr_jar" -d "$pr_build/classes" "$pr_build/gen/com/zhangkai/phonerelay/R.java"
+"$pr_kotlinc" android/src -classpath "$pr_jar:$pr_build/classes" -jvm-target 1.8 -d "$pr_build/classes"
+jar cf "$pr_build/app.jar" -C "$pr_build/classes" .
 "$pr_tools/d8" --lib "$pr_jar" --min-api 30 --output "$pr_build/dex" \
   "$pr_build/app.jar" "$pr_kotlin_lib/kotlin-stdlib.jar"
 zip -j "$pr_build/unsigned.apk" "$pr_build"/dex/classes*.dex
@@ -147,7 +158,7 @@ Kotlin 代码只用公开 SDK API 和 Kotlin 标准库；APK 不含原生库，�
 
 | 路径 | 用途 |
 | --- | --- |
-| `android/` | 应用源码：清单、资源、三个 Kotlin 文件 |
+| `android/` | 应用源码：清单、资源、Kotlin 源码 |
 | `assets/icon-512.png` | 启动图标 |
 | `relay/` | 中继共享核心（`core.cjs`）+ Node.js 服务器 |
 | `workers/` | Cloudflare Workers 中继（Durable Object） |

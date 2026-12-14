@@ -126,7 +126,7 @@ WORK="$(mktemp -d)"; mkdir -p "$WORK/gen" "$WORK/classes" "$WORK/dex"
 "$BT/aapt2" compile --dir android/res -o "$WORK/res.zip"
 "$BT/aapt2" link -I "$ANDROID_JAR" --manifest android/AndroidManifest.xml \
   --min-sdk-version 30 --target-sdk-version 34 \
-  --version-code 1 --version-name 1.0 \
+  --version-code 7 --version-name 1.6 \
   --java "$WORK/gen" -o "$WORK/base.apk" "$WORK/res.zip"
 
 # 2) 编译 Kotlin 源码 + 生成的 R.java
@@ -161,7 +161,8 @@ cp "$WORK/dex/classes.dex" "$WORK/classes.dex"
 2. **填配置**：在 App 主界面填两项后点「启动服务」：
    - 「中继服务器地址」：`https://phone-relay.<你的子域>.workers.dev`（必须是 HTTPS；只有中继跑在本机回环地址时才允许 HTTP，这是 App 的硬校验）。
    - 「手机端令牌」：`<你的 PHONE_TOKEN>`（别和 AGENT_TOKEN 填反，两端 token 不通用）。
-   配置存在 App 私有存储里。启动后状态卡显示连接状态，前台服务通知常驻即在轮询。
+   配置存在 App 私有存储里。启动后看状态卡确认连接情况。通知的「停止」可关闭中继。
+   可选：点「悬浮窗权限」，在系统列表中允许 Muse Phone Relay 显示在其他应用上层，返回后点「显示悬浮球」。HyperOS 还可在应用详情检查悬浮窗权限。拒绝授权不影响主界面启停。
 3. **防后台冻结（小米/MIUI 尤其重要）**：给本 App 开「自启动」、省电策略设为「无限制」，并在最近任务里把它锁定。后台被冻结是手机「失联」最常见的原因。
 
 ## 第 4 步：控制端发命令
