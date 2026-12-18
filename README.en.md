@@ -4,7 +4,7 @@
 
 An open-source tool that lets an AI agent remotely operate an Android phone inside a chat session—reading the screen, tapping, swiping, typing, launching apps, and taking screenshots—without root, without exposing ports on the phone, and with a self-hosted relay.
 
-![App Icon](assets/icon-512.png)
+![How it works](assets/demo.gif)
 
 The phone only initiates outbound HTTPS connections to the relay and never exposes any ports. A controller (such as an AI assistant on a Linux host) submits commands to the relay and waits for the results.
 
